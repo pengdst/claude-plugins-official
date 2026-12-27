@@ -26,7 +26,9 @@ import { MsgCache, MessageBatcher, buildReplyChain, composeBatch, describeLocati
 import { AlbumBuffer, UPLOAD_ACTION, sendFile, sendKindForFile, shouldAutoDownloadDocument, synthesizeVoice, toSticker, toVideoNote, transcribe, type TtsConfig } from './media.js'
 import { ChatActionKeepAlive, keepAliveTiming, type KeepAliveConfig } from './chat-action.js'
 import { ReactionStatus, TELEGRAM_REACTIONS, statusReactions, toTelegramReaction, type ReactionConfig } from './reactions.js'
-import { PID_FILE, PINNED_FILE, PROGRESS_FILE, SESSION_FILE, STATE_DIR } from './state-dir.js'
+import { PID_FILE, PINNED_FILE, PROGRESS_FILE, INBOUND_LOG_FILE, SERVER_LOG_FILE, SESSION_FILE, STATE_DIR } from './state-dir.js'
+import { CappedFile, CappedLog, PollWatchdog, copyStderrTo, guardGetUpdates } from './server-log.js'
+import { inboundLines } from './inbound-log.js'
 import { AskRelay, ASK_ID_RE, clearAsk, disableAsk, enableAsk, pendingRequestIds, readRequest, writeAnswer, type Button } from './ask.js'
 import { PinnedStatus, loadPinnedIds, pinnedIntervalMs, readSessionSnapshot, renderPinned, renderUsage, savePinnedIds } from './pinned.js'
 import { FileTail, MAX_PROGRESS_BYTES, ProgressView, parseProgressLine } from './progress.js'
@@ -68,6 +70,9 @@ const INBOX_DIR = join(STATE_DIR, 'inbox')
 // survive as an orphan and hold the slot forever, so every new session sees
 // 409 Conflict. Kill any stale holder before we start polling.
 mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 })
+const serverLog = new CappedLog(SERVER_LOG_FILE)
+const inboundLog = new CappedFile(INBOUND_LOG_FILE)
+copyStderrTo(serverLog)
 try {
   const stale = parseInt(readFileSync(PID_FILE, 'utf8'), 10)
   if (stale > 1 && stale !== process.pid) {
@@ -95,6 +100,13 @@ process.on('uncaughtException', err => {
 })
 
 const bot = new Bot(TOKEN)
+const pollWatchdog = new PollWatchdog()
+const writeStderr = (text: string) => void process.stderr.write(text)
+bot.api.config.use(guardGetUpdates(pollWatchdog, writeStderr) as Parameters<typeof bot.api.config.use>[0])
+setInterval(() => {
+  const stalled = pollWatchdog.check(Date.now())
+  if (stalled) writeStderr(stalled)
+}, 5000).unref()
 let botUsername = ''
 
 type PendingEntry = {
@@ -425,7 +437,7 @@ const mcp = new Server(
       },
     },
     instructions: [
-      'The sender reads Telegram, not this session. Anything you want them to see must go through the reply tool — your transcript output never reaches their chat.',
+      'The sender reads Telegram, not this session: to answer a Telegram message, use the reply tool, since your transcript output never reaches their chat. Telegram is not the default channel for everything. When you start a message yourself, or the topic is already running on another channel (for example Slack), follow the channel rules the user set (such as a channels doc in the project) and send it there; do not also mirror it to Telegram.',
       '',
       'Messages from Telegram arrive as <channel source="telegram" chat_id="..." message_id="..." user="..." ts="...">. If the tag has an image_path attribute, Read that file — it is a photo the sender attached; for an album it lists several comma-separated paths, Read each. If the tag has document_path, Read that file — it is a document the sender attached. If the tag has attachment_file_id, call download_attachment with that file_id to fetch the file, then Read the returned path. Reply with the reply tool — pass chat_id back. Use reply_to (set to a message_id) only when replying to an earlier message; the latest message doesn\'t need a quote-reply, omit reply_to for normal responses.',
       '',
@@ -579,6 +591,8 @@ const batcher = new MessageBatcher({
   debounceMs: 5000,
   maxBatch: 50,
   condenseAt: 20,
+  longTextChars: 3900,
+  longTextHoldMs: 2000,
   flush: (chatId, items, condensed) => {
     const access = loadAccess()
     if (access.progressMessage !== false) progressView.begin(chatId)
@@ -587,7 +601,7 @@ const batcher = new MessageBatcher({
     mcp.notification({
       method: 'notifications/claude/channel',
       params: { content, meta },
-    }).catch(err => {
+    }).then(() => inboundLog.append(inboundLines(chatId, items, new Date().toISOString()))).catch(err => {
       process.stderr.write(`telegram channel: failed to deliver inbound to Claude: ${err}\n`)
     })
   },
@@ -1090,10 +1104,12 @@ async function handleButtonPress(ctx: Context, data: string): Promise<void> {
   await ctx.answerCallbackQuery({ text: label }).catch(() => {})
   await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {})
 
+  const receivedAt = new Date().toISOString()
   const msg = ctx.callbackQuery!.message
   const chat_id = String(ctx.chat!.id)
   batcher.add(chat_id, {
     text: `(button: ${label})`,
+    receivedAt,
     meta: {
       chat_id,
       ...(msg ? { message_id: String(msg.message_id) } : {}),
@@ -1278,6 +1294,7 @@ async function handleInbound(
   fetchMedia: (() => Promise<MediaExtras>) | undefined,
   attachment?: AttachmentMeta,
 ): Promise<void> {
+  const receivedAt = new Date().toISOString()
   const result = gate(ctx)
 
   if (result.action === 'drop') return
@@ -1318,6 +1335,7 @@ async function handleInbound(
   // annotation is forgeable by any allowlisted sender typing that string.
   batcher.add(chat_id, {
     text: content,
+    receivedAt,
     meta: {
       chat_id,
       ...(msgId != null ? { message_id: String(msgId) } : {}),

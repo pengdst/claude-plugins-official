@@ -166,12 +166,15 @@ export function formatForwardOrigin(msg: Record<string, unknown>): string | unde
 export type BatchItem = {
   text: string
   meta: Record<string, string>
+  receivedAt?: string
 }
 
 export type BatcherOpts = {
   debounceMs: number
   maxBatch: number
   condenseAt: number
+  longTextChars: number
+  longTextHoldMs: number
   flush: (chatId: string, items: BatchItem[], condensed: boolean) => void
 }
 
@@ -185,6 +188,10 @@ export class MessageBatcher {
   add(chatId: string, item: BatchItem): void {
     const b = this.buffers.get(chatId)
     if (!b) {
+      if (item.text.length >= this.opts.longTextChars) {
+        this.buffers.set(chatId, { items: [item], timer: this.arm(chatId, this.opts.longTextHoldMs) })
+        return
+      }
       this.opts.flush(chatId, [item], false)
       this.buffers.set(chatId, { items: [], timer: this.arm(chatId) })
       return
@@ -198,8 +205,8 @@ export class MessageBatcher {
     b.timer = this.arm(chatId)
   }
 
-  private arm(chatId: string): ReturnType<typeof setTimeout> {
-    const t = setTimeout(() => this.flushChat(chatId), this.opts.debounceMs)
+  private arm(chatId: string, ms = this.opts.debounceMs): ReturnType<typeof setTimeout> {
+    const t = setTimeout(() => this.flushChat(chatId), ms)
     t.unref?.()
     return t
   }

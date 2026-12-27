@@ -128,12 +128,16 @@ function item(id: number, text = `m${id}`, extra: Record<string, string> = {}): 
 }
 
 describe('MessageBatcher', () => {
+  const LONG = 'x'.repeat(3900)
+
   function setup(debounceMs = 20, maxBatch = 50, condenseAt = 20) {
     const flushes: { chatId: string; items: BatchItem[]; condensed: boolean }[] = []
     const b = new MessageBatcher({
       debounceMs,
       maxBatch,
       condenseAt,
+      longTextChars: 3900,
+      longTextHoldMs: 2000,
       flush: (chatId, items, condensed) => flushes.push({ chatId, items, condensed }),
     })
     return { b, flushes }
@@ -151,6 +155,38 @@ describe('MessageBatcher', () => {
     jest.useRealTimers()
     expect(flushes).toHaveLength(2)
     expect(flushes[1]!.items.map(i => i.text)).toEqual(['m2', 'm3'])
+  })
+
+  test('a long first message waits and flushes once with the piece that follows', () => {
+    jest.useFakeTimers()
+    const { b, flushes } = setup(5000)
+    b.add('c', item(1, LONG))
+    expect(flushes).toHaveLength(0)
+    jest.advanceTimersByTime(1000)
+    b.add('c', item(2, 'tail'))
+    jest.advanceTimersByTime(5000)
+    jest.useRealTimers()
+    expect(flushes).toHaveLength(1)
+    expect(flushes[0]!.items.map(i => i.meta.message_id)).toEqual(['1', '2'])
+  })
+
+  test('a short first message still flushes at once', () => {
+    const { b, flushes } = setup()
+    b.add('c', item(1, 'x'.repeat(3899)))
+    expect(flushes).toHaveLength(1)
+    b.flushAll()
+  })
+
+  test('a long message alone flushes after the hold', () => {
+    jest.useFakeTimers()
+    const { b, flushes } = setup(5000)
+    b.add('c', item(1, LONG))
+    jest.advanceTimersByTime(1999)
+    expect(flushes).toHaveLength(0)
+    jest.advanceTimersByTime(1)
+    jest.useRealTimers()
+    expect(flushes).toHaveLength(1)
+    expect(flushes[0]!.items).toHaveLength(1)
   })
 
   test('chats are independent', () => {
