@@ -2,7 +2,6 @@ import { readFileSync } from 'fs'
 
 export type DenyEntry = { phrase: string; english: string }
 
-
 const reportedUnreadable = new Set<string>()
 
 export function parseDenylist(text: string): DenyEntry[] {
@@ -38,8 +37,7 @@ export function languageNote(found: DenyEntry[]): string {
 }
 
 export function denylistFile(c: { languageDenylistFile?: string }): string {
-  if (c.languageDenylistFile === '') return ''
-  return c.languageDenylistFile || ''
+  return c.languageDenylistFile ?? ''
 }
 
 export function loadDenylist(file: string): DenyEntry[] {

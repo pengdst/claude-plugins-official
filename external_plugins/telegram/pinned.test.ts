@@ -112,6 +112,8 @@ describe('PinnedStatus', () => {
   let log: string[]
   let saved: Record<string, number>[]
   let editError: Error | undefined
+  let logged: string[]
+  let pinError: Error | undefined
   const make = (ids: Record<string, number> = {}) =>
     new PinnedStatus(ids, {
       send: async (chat, text) => {
@@ -123,10 +125,12 @@ describe('PinnedStatus', () => {
         log.push(`edit ${chat} ${id} ${text}`)
       },
       pin: async (chat, id) => {
+        if (pinError) throw pinError
         log.push(`pin ${chat} ${id}`)
       },
       save: ids => saved.push({ ...ids }),
       now: () => now,
+      log: message => logged.push(message),
     })
   const settle = async () => {
     for (let i = 0; i < 6; i++) await Promise.resolve()
@@ -138,6 +142,8 @@ describe('PinnedStatus', () => {
     log = []
     saved = []
     editError = undefined
+    logged = []
+    pinError = undefined
   })
   afterEach(() => jest.useRealTimers())
 
@@ -153,7 +159,7 @@ describe('PinnedStatus', () => {
     const s = make({ '1': 55 })
     s.update(['1'], 'A')
     await settle()
-    expect(log).toEqual(['edit 1 55 A'])
+    expect(log).toEqual(['edit 1 55 A', 'pin 1 55'])
     expect(saved).toEqual([])
   })
 
@@ -165,11 +171,11 @@ describe('PinnedStatus', () => {
     s.update(['1'], 'B')
     s.update(['1'], 'C')
     await settle()
-    expect(log).toEqual(['edit 1 55 A'])
+    expect(log).toEqual(['edit 1 55 A', 'pin 1 55'])
     now += PINNED_UPDATE_INTERVAL_MS - 10_000
     jest.advanceTimersByTime(PINNED_UPDATE_INTERVAL_MS - 10_000)
     await settle()
-    expect(log).toEqual(['edit 1 55 A', 'edit 1 55 C'])
+    expect(log).toEqual(['edit 1 55 A', 'pin 1 55', 'edit 1 55 C'])
   })
 
   test('identical text is not re-sent', async () => {
@@ -179,7 +185,28 @@ describe('PinnedStatus', () => {
     now += PINNED_UPDATE_INTERVAL_MS
     s.update(['1'], 'A')
     await settle()
-    expect(log).toEqual(['edit 1 55 A'])
+    expect(log).toEqual(['edit 1 55 A', 'pin 1 55'])
+  })
+
+  test('a stored message that is no longer pinned is pinned once after the first edit', async () => {
+    const s = make({ '1': 55 })
+    s.update(['1'], 'A')
+    await settle()
+    now += PINNED_UPDATE_INTERVAL_MS
+    s.update(['1'], 'B')
+    await settle()
+    expect(log).toEqual(['edit 1 55 A', 'pin 1 55', 'edit 1 55 B'])
+  })
+
+  test('already-pinned is ignored, other pin errors are logged', async () => {
+    pinError = new Error('Bad Request: message is already pinned')
+    make({ '1': 55 }).update(['1'], 'A')
+    await settle()
+    expect(logged).toEqual([])
+    pinError = new Error('Forbidden: not enough rights')
+    make({ '2': 56 }).update(['2'], 'A')
+    await settle()
+    expect(logged).toEqual(['pinned status pin failed in 2: Forbidden: not enough rights'])
   })
 
   test('a deleted pinned message is replaced and the new id saved', async () => {
@@ -197,14 +224,15 @@ describe('PinnedStatus', () => {
     s.update(['1'], 'A')
     await settle()
     expect(log).toEqual([])
+    expect(logged).toEqual(['pinned status edit failed in 1: network down'])
   })
 
-  test('not-modified counts as success', async () => {
+  test('not-modified counts as success and still pins once', async () => {
     editError = new Error('Bad Request: message is not modified')
     const s = make({ '1': 55 })
     s.update(['1'], 'A')
     await settle()
-    expect(log).toEqual([])
+    expect(log).toEqual(['pin 1 55'])
     expect(saved).toEqual([])
   })
 

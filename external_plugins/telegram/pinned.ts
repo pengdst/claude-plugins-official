@@ -126,6 +126,7 @@ export type PinnedStatusDeps = {
   pin: (chatId: string, messageId: number) => Promise<unknown>
   save: (ids: Record<string, number>) => void
   now: () => number
+  log: (message: string) => void
 }
 
 const GONE_RE = /not found|can't be edited|MESSAGE_ID_INVALID/i
@@ -133,6 +134,7 @@ const GONE_RE = /not found|can't be edited|MESSAGE_ID_INVALID/i
 export class PinnedStatus {
   private lastRun = -Infinity
   private lastText = new Map<string, string>()
+  private pinnedThisProcess = new Set<string>()
   private queued?: { chatIds: string[]; text: string }
   private timer?: ReturnType<typeof setTimeout>
 
@@ -172,14 +174,19 @@ export class PinnedStatus {
       try {
         await this.deps.edit(chatId, existing, text)
         this.lastText.set(chatId, text)
+        await this.pinOnce(chatId, existing)
         return
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
+        const msg = errorMessage(err)
         if (/not modified/i.test(msg)) {
           this.lastText.set(chatId, text)
+          await this.pinOnce(chatId, existing)
           return
         }
-        if (!GONE_RE.test(msg)) return
+        if (!GONE_RE.test(msg)) {
+          this.deps.log(`pinned status edit failed in ${chatId}: ${msg}`)
+          return
+        }
       }
     }
     try {
@@ -187,7 +194,29 @@ export class PinnedStatus {
       this.ids[chatId] = id
       this.lastText.set(chatId, text)
       this.deps.save(this.ids)
-      await this.deps.pin(chatId, id).catch(() => {})
-    } catch {}
+      this.pinnedThisProcess.add(chatId)
+      await this.pin(chatId, id)
+    } catch (err) {
+      this.deps.log(`pinned status send failed in ${chatId}: ${errorMessage(err)}`)
+    }
   }
+
+  private async pinOnce(chatId: string, messageId: number): Promise<void> {
+    if (this.pinnedThisProcess.has(chatId)) return
+    this.pinnedThisProcess.add(chatId)
+    await this.pin(chatId, messageId)
+  }
+
+  private async pin(chatId: string, messageId: number): Promise<void> {
+    try {
+      await this.deps.pin(chatId, messageId)
+    } catch (err) {
+      const msg = errorMessage(err)
+      if (!/already pinned/i.test(msg)) this.deps.log(`pinned status pin failed in ${chatId}: ${msg}`)
+    }
+  }
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
 }
