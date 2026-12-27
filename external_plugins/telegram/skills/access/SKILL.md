@@ -128,6 +128,7 @@ listed in the README's Tuning section. Validate types:
 - `voiceLanguage`: ISO-639-1 code string
 - `ttsVoice`: macOS `say` voice name
 - `ttsRate`, `ttsPitch`: positive number
+- `languageDenylistFile`: file path string, or `""` to disable the translated-term note
 - `replyToMode`: `off` | `first` | `all`
 - `textChunkLimit`: number
 - `chunkMode`: `length` | `newline`

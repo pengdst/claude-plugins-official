@@ -17,7 +17,6 @@ import {
 } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import { Bot, GrammyError, InlineKeyboard, type Context } from 'grammy'
-import type { ReactionTypeEmoji } from 'grammy/types'
 import { randomBytes } from 'crypto'
 import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, renameSync, realpathSync, chmodSync } from 'fs'
 import { tmpdir } from 'os'
@@ -32,6 +31,8 @@ import { AskRelay, ASK_ID_RE, clearAsk, disableAsk, enableAsk, pendingRequestIds
 import { PinnedStatus, loadPinnedIds, pinnedIntervalMs, readSessionSnapshot, renderPinned, renderUsage, savePinnedIds } from './pinned.js'
 import { FileTail, MAX_PROGRESS_BYTES, ProgressView, parseProgressLine } from './progress.js'
 import { MIN_PERMISSION_RELAY_VERSION, supportsPermissionRelay } from './version.js'
+import { PERMISSION_CALLBACK_RE, PermissionRelay, disablePermissionRelay, enablePermissionRelay } from './permission.js'
+import { englishTermsFor, languageNoteFor } from './denylist.js'
 
 const ACCESS_FILE = join(STATE_DIR, 'access.json')
 const APPROVED_DIR = join(STATE_DIR, 'approved')
@@ -93,12 +94,6 @@ process.on('uncaughtException', err => {
   process.stderr.write(`telegram channel: uncaught exception: ${err}\n`)
 })
 
-// Permission-reply spec from anthropics/claude-cli-internal
-// src/services/mcp/channelPermissions.ts — inlined (no CC repo dep).
-// 5 lowercase letters a-z minus 'l'. Case-insensitive for phone autocorrect.
-// Strict: no bare yes/no (conversational), no prefix/suffix chatter.
-const PERMISSION_REPLY_RE = /^\s*(y|yes|n|no)\s+([a-km-z]{5})\s*$/i
-
 const bot = new Bot(TOKEN)
 let botUsername = ''
 
@@ -134,6 +129,9 @@ type Access = ReactionConfig & KeepAliveConfig & TtsConfig & {
   pinnedIntervalSeconds?: number
   progressMessage?: boolean
   voiceLanguage?: string
+  languageDenylistFile?: string
+  languageSwapSkip?: string[]
+  languageSwap?: boolean
 }
 
 function defaultAccess(): Access {
@@ -190,6 +188,9 @@ function readAccessFile(): Access {
       pinnedIntervalSeconds: parsed.pinnedIntervalSeconds,
       progressMessage: parsed.progressMessage,
       voiceLanguage: parsed.voiceLanguage,
+      languageDenylistFile: parsed.languageDenylistFile,
+      languageSwapSkip: Array.isArray(parsed.languageSwapSkip) ? parsed.languageSwapSkip.filter((s: unknown) => typeof s === 'string') : undefined,
+      languageSwap: parsed.languageSwap === false ? false : undefined,
       ttsVoice: parsed.ttsVoice,
       ttsRate: parsed.ttsRate,
       ttsPitch: parsed.ttsPitch,
@@ -421,12 +422,6 @@ const mcp = new Server(
       tools: {},
       experimental: {
         'claude/channel': {},
-        // Permission-relay opt-in (anthropics/claude-cli-internal#23061).
-        // Declaring this asserts we authenticate the replier — which we do:
-        // gate()/access.allowFrom already drops non-allowlisted senders before
-        // handleInbound runs. A server that can't authenticate the replier
-        // should NOT declare this.
-        'claude/channel/permission': {},
       },
     },
     instructions: [
@@ -445,14 +440,13 @@ const mcp = new Server(
   },
 )
 
-let permissionRelayEnabled = false
 let ccVersion: string | undefined
 
 mcp.oninitialized = () => {
   ccVersion = mcp.getClientVersion()?.version
   if (supportsPermissionRelay(ccVersion)) {
-    permissionRelayEnabled = true
     startAskRelay()
+    startPermissionRelay()
     return
   }
   process.stderr.write(
@@ -503,6 +497,20 @@ function scanAskRequests(): void {
 function startAskRelay(): void {
   enableAsk(STATE_DIR)
   setInterval(scanAskRequests, 1000).unref()
+}
+
+const permissionRelay = new PermissionRelay(STATE_DIR, {
+  chatIds: () => loadAccess().allowFrom,
+  send: async (chatId, text, buttons) =>
+    (await bot.api.sendMessage(chatId, text, { reply_markup: inlineKeyboard(buttons) })).message_id,
+  edit: (chatId, messageId, text, buttons) =>
+    bot.api.editMessageText(chatId, messageId, text, { reply_markup: inlineKeyboard(buttons) }),
+  remove: (chatId, messageId) => bot.api.deleteMessage(chatId, messageId),
+})
+
+function startPermissionRelay(): void {
+  enablePermissionRelay(STATE_DIR)
+  setInterval(() => void permissionRelay.scan().catch(() => {}), 1000).unref()
 }
 
 const msgCache = new MsgCache(1000)
@@ -584,41 +592,6 @@ const batcher = new MessageBatcher({
     })
   },
 })
-
-// Stores full permission details for "See more" expansion keyed by request_id.
-const pendingPermissions = new Map<string, { tool_name: string; description: string; input_preview: string }>()
-
-// Receive permission_request from CC → format → send to all allowlisted DMs.
-// Groups are intentionally excluded — the security thread resolution was
-// "single-user mode for official plugins." Anyone in access.allowFrom
-// already passed explicit pairing; group members haven't.
-mcp.setNotificationHandler(
-  z.object({
-    method: z.literal('notifications/claude/channel/permission_request'),
-    params: z.object({
-      request_id: z.string(),
-      tool_name: z.string(),
-      description: z.string(),
-      input_preview: z.string(),
-    }),
-  }),
-  async ({ params }) => {
-    if (!permissionRelayEnabled) return
-    const { request_id, tool_name, description, input_preview } = params
-    pendingPermissions.set(request_id, { tool_name, description, input_preview })
-    const access = loadAccess()
-    const text = `🔐 Permission: ${tool_name}`
-    const keyboard = new InlineKeyboard()
-      .text('See more', `perm:more:${request_id}`)
-      .text('✅ Allow', `perm:allow:${request_id}`)
-      .text('❌ Deny', `perm:deny:${request_id}`)
-    for (const chat_id of access.allowFrom) {
-      void bot.api.sendMessage(chat_id, text, { reply_markup: keyboard }).catch(e => {
-        process.stderr.write(`permission_request send to ${chat_id} failed: ${e}\n`)
-      })
-    }
-  },
-)
 
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
@@ -705,8 +678,20 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           chat_id: { type: 'string' },
           message_id: { type: 'string' },
           emoji: { type: 'string' },
+          big: { type: 'boolean', description: 'Play the big reaction animation. Default false.' },
         },
         required: ['chat_id', 'message_id', 'emoji'],
+      },
+    },
+    {
+      name: 'done_no_reply',
+      description: 'Mark the inbound message as handled without sending a reply: clears the writing status. Use when a message needs no answer.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          chat_id: { type: 'string' },
+        },
+        required: ['chat_id'],
       },
     },
     {
@@ -747,7 +732,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
     switch (req.params.name) {
       case 'reply': {
         const chat_id = args.chat_id as string
-        const text = args.text as string
+        const rawText = args.text as string
+        const text = englishTermsFor(rawText, loadAccess())
         const reply_to = args.reply_to != null ? Number(args.reply_to) : undefined
         const files = (args.files as string[] | undefined) ?? []
         const format = (args.format as string | undefined) ?? 'text'
@@ -769,6 +755,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         }
 
         const access = loadAccess()
+        const denyNote = languageNoteFor(rawText, access)
         const limit = Math.max(1, Math.min(access.textChunkLimit ?? MAX_CHUNK_LIMIT, MAX_CHUNK_LIMIT))
         const mode = access.chunkMode ?? 'length'
         const replyMode = access.replyToMode ?? 'first'
@@ -829,10 +816,11 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
 
         status.replied(chat_id, statusReactions(access).done)
         chatAction.stop(chat_id)
-        const result =
+        const sentResult =
           sentIds.length === 1
             ? `sent (id: ${sentIds[0]})`
             : `sent ${sentIds.length} parts (ids: ${sentIds.join(', ')})`
+        const result = denyNote ? `${denyNote}; ${sentResult}` : sentResult
         return { content: [{ type: 'text', text: result }] }
       }
       case 'send_media': {
@@ -896,8 +884,15 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         }
         await bot.api.setMessageReaction(args.chat_id as string, Number(args.message_id), [
           { type: 'emoji', emoji },
-        ])
+        ], { is_big: args.big === true })
         return { content: [{ type: 'text', text: 'reacted' }] }
+      }
+      case 'done_no_reply': {
+        const chat_id = args.chat_id as string
+        assertAllowedChat(chat_id)
+        status.replied(chat_id, statusReactions(loadAccess()).done)
+        chatAction.stop(chat_id)
+        return { content: [{ type: 'text', text: 'handled' }] }
       }
       case 'download_attachment': {
         const path = await downloadFile(args.file_id as string)
@@ -907,14 +902,18 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         assertAllowedChat(args.chat_id as string)
         const editFormat = (args.format as string | undefined) ?? 'text'
         const editParseMode = editFormat === 'markdownv2' ? 'MarkdownV2' as const : undefined
+        const access = loadAccess()
+        const denyNote = languageNoteFor(args.text as string, access)
+        const editText = englishTermsFor(args.text as string, access)
         const edited = await bot.api.editMessageText(
           args.chat_id as string,
           Number(args.message_id),
-          args.text as string,
+          editText,
           ...(editParseMode ? [{ parse_mode: editParseMode }] : []),
         )
         const id = typeof edited === 'object' ? edited.message_id : args.message_id
-        return { content: [{ type: 'text', text: `edited (id: ${id})` }] }
+        const result = denyNote ? `${denyNote}; edited (id: ${id})` : `edited (id: ${id})`
+        return { content: [{ type: 'text', text: result }] }
       }
       default:
         return {
@@ -943,6 +942,7 @@ function shutdown(): void {
   process.stderr.write('telegram channel: shutting down\n')
   batcher.flushAll()
   disableAsk(STATE_DIR)
+  disablePermissionRelay(STATE_DIR)
   try {
     if (parseInt(readFileSync(PID_FILE, 'utf8'), 10) === process.pid) rmSync(PID_FILE)
   } catch {}
@@ -1024,9 +1024,6 @@ bot.command('status', async ctx => {
   await ctx.reply(`Not paired. Send me a message to get a pairing code.`)
 })
 
-// Inline-button handler for permission requests. Callback data is
-// `perm:allow:<id>`, `perm:deny:<id>`, or `perm:more:<id>`.
-// Security mirrors the text-reply path: allowFrom must contain the sender.
 bot.on('callback_query:data', async ctx => {
   const data = ctx.callbackQuery.data
   if (data.startsWith('btn:')) {
@@ -1037,58 +1034,25 @@ bot.on('callback_query:data', async ctx => {
     await handleAskPress(ctx, data)
     return
   }
-  const m = /^perm:(allow|deny|more):([a-km-z]{5})$/.exec(data)
+  const m = PERMISSION_CALLBACK_RE.exec(data)
   if (!m) {
     await ctx.answerCallbackQuery().catch(() => {})
     return
   }
-  const access = loadAccess()
-  const senderId = String(ctx.from.id)
-  if (!access.allowFrom.includes(senderId)) {
+  if (!loadAccess().allowFrom.includes(String(ctx.from.id))) {
     await ctx.answerCallbackQuery({ text: 'Not authorized.' }).catch(() => {})
     return
   }
-  const [, behavior, request_id] = m
-
-  if (behavior === 'more') {
-    const details = pendingPermissions.get(request_id)
-    if (!details) {
-      await ctx.answerCallbackQuery({ text: 'Details no longer available.' }).catch(() => {})
-      return
-    }
-    const { tool_name, description, input_preview } = details
-    let prettyInput: string
-    try {
-      prettyInput = JSON.stringify(JSON.parse(input_preview), null, 2)
-    } catch {
-      prettyInput = input_preview
-    }
-    const expanded =
-      `🔐 Permission: ${tool_name}\n\n` +
-      `tool_name: ${tool_name}\n` +
-      `description: ${description}\n` +
-      `input_preview:\n${prettyInput}`
-    const keyboard = new InlineKeyboard()
-      .text('✅ Allow', `perm:allow:${request_id}`)
-      .text('❌ Deny', `perm:deny:${request_id}`)
-    await ctx.editMessageText(expanded, { reply_markup: keyboard }).catch(() => {})
-    await ctx.answerCallbackQuery().catch(() => {})
+  const [, id, action] = m
+  const msg = ctx.callbackQuery.message
+  if (action === 'more') {
+    const shown = msg ? await permissionRelay.expand(id, String(msg.chat.id), msg.message_id).catch(() => false) : false
+    await ctx.answerCallbackQuery(shown ? {} : { text: 'Details no longer available.' }).catch(() => {})
     return
   }
-
-  void mcp.notification({
-    method: 'notifications/claude/channel/permission',
-    params: { request_id, behavior },
-  })
-  pendingPermissions.delete(request_id)
-  const label = behavior === 'allow' ? '✅ Allowed' : '❌ Denied'
-  await ctx.answerCallbackQuery({ text: label }).catch(() => {})
-  // Replace buttons with the outcome so the same request can't be answered
-  // twice and the chat history shows what was chosen.
-  const msg = ctx.callbackQuery.message
-  if (msg && 'text' in msg && msg.text) {
-    await ctx.editMessageText(`${msg.text}\n\n${label}`).catch(() => {})
-  }
+  const choice = action === 'allow' || action === 'deny' ? action : Number(action)
+  const result = await permissionRelay.press(id, choice)
+  await ctx.answerCallbackQuery({ text: result === 'gone' ? 'Already resolved.' : action === 'deny' ? '❌ Denied' : '✅ Allowed' }).catch(() => {})
 })
 
 async function handleAskPress(ctx: Context, data: string): Promise<void> {
@@ -1330,28 +1294,6 @@ async function handleInbound(
   const from = ctx.from!
   const chat_id = String(ctx.chat!.id)
   const msgId = ctx.message?.message_id
-
-  // Permission-reply intercept: if this looks like "yes xxxxx" for a
-  // pending permission request, emit the structured event instead of
-  // relaying as chat. The sender is already gate()-approved at this point
-  // (non-allowlisted senders were dropped above), so we trust the reply.
-  const permMatch = PERMISSION_REPLY_RE.exec(text)
-  if (permMatch) {
-    void mcp.notification({
-      method: 'notifications/claude/channel/permission',
-      params: {
-        request_id: permMatch[2]!.toLowerCase(),
-        behavior: permMatch[1]!.toLowerCase().startsWith('y') ? 'allow' : 'deny',
-      },
-    })
-    if (msgId != null) {
-      const emoji = permMatch[1]!.toLowerCase().startsWith('y') ? '✅' : '❌'
-      void bot.api.setMessageReaction(chat_id, msgId, [
-        { type: 'emoji', emoji: emoji as ReactionTypeEmoji['emoji'] },
-      ]).catch(() => {})
-    }
-    return
-  }
 
   if (access.typingKeepAlive === false) void bot.api.sendChatAction(chat_id, 'typing').catch(() => {})
   else chatAction.start(chat_id, keepAliveTiming(access))

@@ -88,7 +88,7 @@ Quick reference: IDs are **numeric user IDs** (get yours from [@userinfobot](htt
 | `reply` | Send to a chat. Takes `chat_id` + `text`, optionally `reply_to` (message ID) for native threading and `files` (absolute paths) for attachments. Files are sent natively by extension: images (`.jpg`/`.png`/`.gif`/`.webp`) as photos, `.ogg`/`.oga`/`.opus` as voice notes, `.mp3`/`.m4a` as audio, `.mp4` as video, anything else as a document. Max 50MB each. `as_voice: true` speaks `text` with offline text-to-speech and sends it as a voice note instead of a text message. Auto-chunks text; files send as separate messages after the text. Returns the sent message ID(s). |
 | `send_media` | Send a round video note (`kind: "video_note"`, `source`: any video path; cropped square and cut to 60s) or a sticker (`kind: "sticker"`, `source`: a sticker `file_id`, a `.webp`/`.tgs`/`.webm` sticker file, or any image, which is converted to a 512px sticker). |
 | `send_location` | Send a map pin from `latitude`/`longitude`. With `title` and `address` it is sent as a venue. |
-| `react` | Add an emoji reaction to a message by ID. **Only Telegram's fixed whitelist** is accepted (👍 👎 ❤ 🔥 👀 etc). |
+| `react` | Add an emoji reaction to a message by ID. **Only Telegram's fixed whitelist** is accepted (👍 👎 ❤ 🔥 👀 etc). Pass `big: true` for the big reaction animation (default false). |
 | `edit_message` | Edit a message the bot previously sent. Useful for "working…" → result progress updates. Only works on the bot's own messages. |
 
 Inbound messages start a typing indicator that is resent every 4 seconds until
@@ -135,9 +135,34 @@ This fork keeps every upstream feature and adds the following.
 - The typing indicator is kept alive until the reply is sent (resent every 4s, capped at 10 minutes after the last inbound message) and switches to an upload action while attachments are sent.
 
 **Phone control (Claude Code 2.1.81 or newer)**
-- Permission prompts are relayed with Allow/Deny buttons.
+- Permission prompts from every live Claude Code session are relayed to your DMs, tagged with the session name (see "All-session permission prompts" below).
 - `AskUserQuestion` prompts are sent to your DMs with option buttons (toggle buttons plus Done for multi-select). Your answer is handed back to Claude Code by the shipped `PermissionRequest` hook. Prompts from sessions where the server is not running fall through to the terminal.
 - On older Claude Code versions both are disabled with a warning on stderr; everything else keeps working.
+
+**All-session permission prompts**
+
+Channel messages only reach the session that runs the plugin, so permission prompts are relayed by a user-level `PermissionRequest` hook (`hooks/permission.ts`) that fires in every session on the machine. It is not part of the plugin's own `hooks.json`, because that would only load where the plugin is enabled. Add it to `~/.claude/settings.json`, merged into the existing `hooks` object (use the absolute path of your checkout and your state directory):
+
+```json
+"PermissionRequest": [
+  {
+    "matcher": "",
+    "hooks": [
+      {
+        "type": "command",
+        "command": "TELEGRAM_STATE_DIR=/path/to/state bun /path/to/external_plugins/telegram/hooks/permission.ts",
+        "timeout": 3600
+      }
+    ]
+  }
+]
+```
+
+- Each prompt arrives as one message, `🔐 <session name>` then the tool and a short preview. The buttons are Allow and Deny plus one button per "remember" option that prompt actually carries (always allow a directory, don't ask again for a rule, switch to a mode). A prompt with no such options gets only Allow and Deny. See more shows the details.
+- The message is deleted as soon as the prompt is resolved, whether you tapped a button, answered in the terminal, or it was resolved any other way.
+- The terminal prompt stays answerable while Telegram waits. The hook does nothing, and the normal prompt appears, when the server is not running or no chat is allowlisted.
+- Previews hide secrets before anything is written to disk or sent: tokens and API keys, secret-looking environment values and flags, private keys, URL credentials, emails, phone numbers and long opaque strings. File contents are never shown, and a URL loses its query string. Tools without a dedicated preview show argument names and sizes only; values appear under See more, redacted.
+- Limits: button labels are built from the hook's `permission_suggestions` data, because Claude Code does not pass the dialog's own option text to hooks. That list can include choices the terminal reaches by shortcut (for example a mode switch on Shift+Tab) and not as a numbered option. Feedback text ("Tab to amend") and Esc to cancel have no Telegram equivalent. `AskUserQuestion` from sessions without the plugin is not relayed.
 
 **Monitoring**
 - Agentic mode: while Claude works, one "Working… (Ns)" message lists the latest tool calls and is edited in place (at most every 1.5s). It is deleted when Claude replies, so the reply still pings your phone, or when the turn ends without a reply.
@@ -167,6 +192,7 @@ The behaviour above is tuned in `access.json`, next to `ackReaction`. Every key 
 | `ttsVoice` | `"Damayanti"` | macOS `say` voice for `as_voice` (list them with `say -v '?'`). |
 | `ttsRate` | unset (`say` default, about 175) | Speaking rate for `as_voice`, in words per minute. |
 | `ttsPitch` | unset (no change; 44 is the voice's own pitch) | Base pitch for `as_voice` (`say`'s `[[pbas N]]`); higher is higher. `[[` in the spoken text is stripped so a message cannot inject its own `say` commands. |
+| `languageDenylistFile` | none (no check) | File of `translated phrase\|English term` lines. `reply` and `edit_message` text containing a listed phrase (whole word, any case) is **sent as written**; the tool result gains a leading line `possible translated term: "<phrase>" -> "<english>"` (terms joined with `; `) so the sending session can self-correct. `""` turns the note off; an unreadable file means no note (reported once to stderr). Read on every send. |
 
 Reaction emoji must be on Telegram's whitelist; anything else falls back to the default. Numbers must be positive; anything else falls back to the default.
 

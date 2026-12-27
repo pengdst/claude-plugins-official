@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'fs'
+import { join } from 'path'
 import { ReactionStatus, resolveReaction, statusReactions, toTelegramReaction, type StageReaction } from './reactions.js'
 
 describe('toTelegramReaction', () => {
@@ -128,5 +130,29 @@ describe('ReactionStatus', () => {
     await Bun.sleep(0)
     await Bun.sleep(0)
     expect(applied).toEqual(['✍'])
+  })
+})
+
+describe('done_no_reply tool', () => {
+  const source = readFileSync(join(import.meta.dir, 'server.ts'), 'utf8')
+
+  test('is listed with the handled-without-reply description and chat_id only', () => {
+    const start = source.indexOf("name: 'done_no_reply',")
+    expect(start).toBeGreaterThan(-1)
+    const entry = source.slice(start, source.indexOf("name: '", start + 1))
+    expect(entry).toContain('Mark the inbound message as handled without sending a reply: clears the writing status. Use when a message needs no answer.')
+    expect(entry).toContain("required: ['chat_id']")
+  })
+
+  test('clears the done status behind the allowlist gate and sends nothing', () => {
+    const start = source.indexOf("case 'done_no_reply': {")
+    expect(start).toBeGreaterThan(-1)
+    const block = source.slice(start, source.indexOf("case '", start + 1))
+    expect(block).toContain('assertAllowedChat(chat_id)')
+    expect(block).toContain('status.replied(chat_id, statusReactions(loadAccess()).done)')
+    expect(block).toContain('chatAction.stop(chat_id)')
+    expect(block).toContain("return { content: [{ type: 'text', text: 'handled' }] }")
+    expect(block).not.toContain('bot.api.')
+    expect(block).not.toContain('sendMessage')
   })
 })
