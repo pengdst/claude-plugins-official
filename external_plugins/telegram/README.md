@@ -24,15 +24,27 @@ BotFather replies with a token that looks like `123456789:AAHfiqksKZ8...` — th
 
 These are Claude Code commands — run `claude` to start a session first.
 
-Install the plugin:
+The plugin installs from a local marketplace: a folder with `.claude-plugin/marketplace.json` that points at a copy
+of this plugin's folder, here `plugins/telegram`:
+
+```json
+{
+  "name": "my-plugins",
+  "owner": { "name": "me" },
+  "plugins": [{ "name": "telegram-gateway", "source": "./plugins/telegram" }]
+}
 ```
-/plugin install telegram@claude-plugins-official
+
+Install the plugin from it:
+```
+/plugin marketplace add /path/to/that/folder
+/plugin install telegram-gateway@my-plugins
 ```
 
 **3. Give the server the token.**
 
 ```
-/telegram:configure 123456789:AAHfiqksKZ8...
+/telegram-gateway:configure 123456789:AAHfiqksKZ8...
 ```
 
 Writes `TELEGRAM_BOT_TOKEN=...` to `~/.claude/channels/telegram/.env`. You can also write that file by hand, or set the variable in your shell environment — shell takes precedence.
@@ -44,7 +56,7 @@ Writes `TELEGRAM_BOT_TOKEN=...` to `~/.claude/channels/telegram/.env`. You can a
 The server won't connect without this — exit your session and start a new one:
 
 ```sh
-claude --channels plugin:telegram@claude-plugins-official
+claude --channels plugin:telegram-gateway@my-plugins
 ```
 
 **5. Pair.**
@@ -52,7 +64,7 @@ claude --channels plugin:telegram@claude-plugins-official
 With Claude Code running from the previous step, DM your bot on Telegram — it replies with a 6-character pairing code. If the bot doesn't respond, make sure your session is running with `--channels`. In your Claude Code session:
 
 ```
-/telegram:access pair <code>
+/telegram-gateway:access pair <code>
 ```
 
 Your next DM reaches the assistant.
@@ -61,7 +73,7 @@ Your next DM reaches the assistant.
 
 **6. Lock it down.**
 
-Pairing is for capturing IDs. Once you're in, switch to `allowlist` so strangers don't get pairing-code replies. Ask Claude to do it, or `/telegram:access policy allowlist` directly.
+Pairing is for capturing IDs. Once you're in, switch to `allowlist` so strangers don't get pairing-code replies. Ask Claude to do it, or `/telegram-gateway:access policy allowlist` directly.
 
 ## Access control
 
@@ -73,12 +85,15 @@ Quick reference: IDs are **numeric user IDs** (get yours from [@userinfobot](htt
 
 | Tool | Purpose |
 | --- | --- |
-| `reply` | Send to a chat. Takes `chat_id` + `text`, optionally `reply_to` (message ID) for native threading and `files` (absolute paths) for attachments. Images (`.jpg`/`.png`/`.gif`/`.webp`) send as photos with inline preview; other types send as documents. Max 50MB each. Auto-chunks text; files send as separate messages after the text. Returns the sent message ID(s). |
+| `reply` | Send to a chat. Takes `chat_id` + `text`, optionally `reply_to` (message ID) for native threading and `files` (absolute paths) for attachments. Files are sent natively by extension: images (`.jpg`/`.png`/`.gif`/`.webp`) as photos, `.ogg`/`.oga`/`.opus` as voice notes, `.mp3`/`.m4a` as audio, `.mp4` as video, anything else as a document. Max 50MB each. `as_voice: true` speaks `text` with offline text-to-speech and sends it as a voice note instead of a text message. Auto-chunks text; files send as separate messages after the text. Returns the sent message ID(s). |
+| `send_media` | Send a round video note (`kind: "video_note"`, `source`: any video path; cropped square and cut to 60s) or a sticker (`kind: "sticker"`, `source`: a sticker `file_id`, a `.webp`/`.tgs`/`.webm` sticker file, or any image, which is converted to a 512px sticker). |
+| `send_location` | Send a map pin from `latitude`/`longitude`. With `title` and `address` it is sent as a venue. |
 | `react` | Add an emoji reaction to a message by ID. **Only Telegram's fixed whitelist** is accepted (👍 👎 ❤ 🔥 👀 etc). |
 | `edit_message` | Edit a message the bot previously sent. Useful for "working…" → result progress updates. Only works on the bot's own messages. |
 
-Inbound messages trigger a typing indicator automatically — Telegram shows
-"botname is typing…" while the assistant works on a response.
+Inbound messages start a typing indicator that is resent every 4 seconds until
+the reply is sent (capped at 10 minutes after the last inbound message). While
+`reply` and `send_media` upload, it switches to the matching action: recording voice while text-to-speech renders, then sending voice, photo, video, video note or file; choosing a sticker; finding a location.
 
 ## Photos
 
@@ -96,3 +111,91 @@ assistant needs earlier context, it will ask you to paste or summarize.
 This also means there's no `download_attachment` tool for historical messages
 — photos are downloaded eagerly on arrival since there's no way to fetch them
 later.
+
+## Fork additions
+
+This fork keeps every upstream feature and adds the following.
+
+**Context**
+- Reply chains: quoted parent messages (up to 3 levels) reach Claude as `reply_chain` meta.
+- Forwarded messages carry the original sender as `forward_origin`.
+- Shared map pins arrive as `(location: lat, lon)`, venues as `(venue: title, address at lat, lon)`, with `latitude`/`longitude` (and `venue_title`/`venue_address`) in meta.
+- Messages sent in quick succession are batched (5s debounce); batches of 20 or more are condensed to excerpts.
+
+**Media**
+- Documents (PDF, DOCX, CSV, TXT, JSON, up to 10MB) are downloaded automatically and passed as `document_path`. Audio, video, video notes and stickers arrive as attachments with `attachment_file_id`.
+- Outbound voice, audio, video, video notes, stickers and locations are sent as native Telegram messages. Text-to-speech, video-note and sticker conversion run offline with macOS `say` and `ffmpeg` (with libopus, libx264 and libwebp), which must be on `PATH`.
+- Photo albums arrive as one notification with every path in `image_path`.
+- Downloads are cached per file, so the same file is never fetched twice.
+- Voice messages are transcribed with Whisper when `OPENAI_API_KEY` is set (in the shell or in `~/.claude/channels/telegram/.env`). Without it, voice arrives as an audio attachment. The spoken language defaults to Indonesian (`id`); set `voiceLanguage` in `access.json` to change it.
+
+**Interaction**
+- `reply` accepts `buttons` (inline) and `keyboard` (reply keyboard). A button press arrives as `(button: <label>)`; a keyboard tap arrives as a normal message. The next plain reply to that chat removes the reply keyboard.
+- Status reactions update in place: read, then ✍ (sent with the big animation) while Claude works, cleared on reply. Updates for one message are applied in order. Reactions are validated against Telegram's whitelist before the API call.
+- The typing indicator is kept alive until the reply is sent (resent every 4s, capped at 10 minutes after the last inbound message) and switches to an upload action while attachments are sent.
+
+**Phone control (Claude Code 2.1.81 or newer)**
+- Permission prompts are relayed with Allow/Deny buttons.
+- `AskUserQuestion` prompts are sent to your DMs with option buttons (toggle buttons plus Done for multi-select). Your answer is handed back to Claude Code by the shipped `PermissionRequest` hook. Prompts from sessions where the server is not running fall through to the terminal.
+- On older Claude Code versions both are disabled with a warning on stderr; everything else keeps working.
+
+**Monitoring**
+- Agentic mode: while Claude works, one "Working… (Ns)" message lists the latest tool calls and is edited in place (at most every 1.5s). It is deleted when Claude replies, so the reply still pings your phone, or when the turn ends without a reply.
+- Rich pinned status: each allowlisted DM gets one pinned message. Its first line, which is what Telegram's collapsed pin bar shows, reads `📌 ctx 42% · 5h 17% · 7d 40%`. The following lines show context tokens against the model's window, the plan-limit reset times, and the session (working directory), model and Claude Code version. It is edited in place whenever new usage numbers arrive, at most every 30s.
+- `/usage` in a DM shows the same context and plan-limit numbers on demand.
+- Both read `session.json` in the state directory, written by the shipped mod `hooks/measure.ts` from the mods API (`$.session.usage()`). Mods are early access: start Claude Code with `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`, or the pinned status shows only the session line.
+
+**Tuning**
+
+The behaviour above is tuned in `access.json`, next to `ackReaction`. Every key is optional; leaving it out keeps the default. Edits apply to the next message without a restart (except in static mode). Set them by hand or with `/telegram-gateway:access set <key> <value>`.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `ackReaction` | `"👀"` | Reaction on receipt. `""` turns the stage off. |
+| `ackReactionBig` | `false` | Send the receipt reaction with the big animation. |
+| `workingReaction` | `"✍"` | Reaction while Claude works. `""` turns the stage off. |
+| `workingReactionBig` | `true` | Send the working reaction with the big animation. |
+| `doneReaction` | `""` | Reaction once Claude replies. `""` clears the reaction. |
+| `doneReactionBig` | `false` | Send the done reaction with the big animation. |
+| `typingKeepAlive` | `true` | Keep the typing indicator alive until the reply. `false` sends it once. |
+| `typingIntervalSeconds` | `4` | How often the typing indicator is resent. |
+| `typingMaxSeconds` | `600` | Stop resending this long after the last inbound message. |
+| `pinnedStatus` | `true` | Maintain the pinned status message. |
+| `pinnedIntervalSeconds` | `30` | Minimum time between pinned status edits. |
+| `progressMessage` | `true` | Show the "Working…" progress message. |
+| `voiceLanguage` | `"id"` | ISO-639-1 language passed to Whisper. |
+| `ttsVoice` | `"Damayanti"` | macOS `say` voice for `as_voice` (list them with `say -v '?'`). |
+| `ttsRate` | unset (`say` default, about 175) | Speaking rate for `as_voice`, in words per minute. |
+| `ttsPitch` | unset (no change; 44 is the voice's own pitch) | Base pitch for `as_voice` (`say`'s `[[pbas N]]`); higher is higher. `[[` in the spoken text is stripped so a message cannot inject its own `say` commands. |
+
+Reaction emoji must be on Telegram's whitelist; anything else falls back to the default. Numbers must be positive; anything else falls back to the default.
+
+Example: a quieter setup with 👍 on reply, no progress message and a slower pin:
+
+```json
+{
+  "dmPolicy": "allowlist",
+  "allowFrom": ["<your user id>"],
+  "groups": {},
+  "pending": {},
+  "doneReaction": "👍",
+  "workingReactionBig": false,
+  "progressMessage": false,
+  "pinnedIntervalSeconds": 60
+}
+```
+
+Environment variables are kept for secrets (`TELEGRAM_BOT_TOKEN`, `OPENAI_API_KEY`) and fixed setup (`TELEGRAM_STATE_DIR`, `TELEGRAM_ACCESS_MODE`).
+
+**Shipped hooks** (`hooks/hooks.json`, run with `bun`)
+- `PermissionRequest` on `AskUserQuestion` runs `hooks/ask.ts`.
+- `PreToolUse`, `PostToolUse` and `Stop` (async) run `hooks/progress.ts`, which appends events to `progress.jsonl` in the state directory. Telegram's own tools are skipped.
+- The mod `hooks/measure.ts` (listed under `modules`) writes `session.json` on every `session.measure` event.
+
+**Loading the fork**
+
+```sh
+claude --plugin-dir /path/to/external_plugins/telegram
+```
+
+Use `--plugin-dir` for development; install from a local marketplace for a permanent setup. Pairing and the token setup above are unchanged.
