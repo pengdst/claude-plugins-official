@@ -29,6 +29,7 @@ import { ReactionStatus, TELEGRAM_REACTIONS, statusReactions, toTelegramReaction
 import { PID_FILE, PINNED_FILE, PROGRESS_FILE, INBOUND_LOG_FILE, SERVER_LOG_FILE, SESSION_FILE, STATE_DIR } from './state-dir.js'
 import { CappedFile, CappedLog, PollWatchdog, copyStderrTo, guardGetUpdates } from './server-log.js'
 import { inboundLines } from './inbound-log.js'
+import { runDeliveredCommand } from './delivered-command.js'
 import { AskRelay, ASK_ID_RE, clearAsk, disableAsk, enableAsk, pendingRequestIds, readRequest, writeAnswer, type Button } from './ask.js'
 import { PinnedStatus, loadPinnedIds, pinnedIntervalMs, readSessionSnapshot, renderPinned, renderUsage, savePinnedIds } from './pinned.js'
 import { FileTail, MAX_PROGRESS_BYTES, ProgressView, parseProgressLine } from './progress.js'
@@ -139,6 +140,8 @@ type Access = ReactionConfig & KeepAliveConfig & TtsConfig & {
   textChunkLimit?: number
   /** Split on paragraph boundaries instead of hard char count. */
   chunkMode?: 'length' | 'newline'
+  /** Command and arguments run for each delivered message of an allowlisted sender; {message_id} is replaced. Unset: nothing runs. */
+  deliveredMessageCommand?: string[]
   pinnedStatus?: boolean
   pinnedIntervalSeconds?: number
   progressMessage?: boolean
@@ -198,6 +201,9 @@ function readAccessFile(): Access {
       typingKeepAlive: parsed.typingKeepAlive,
       typingIntervalSeconds: parsed.typingIntervalSeconds,
       typingMaxSeconds: parsed.typingMaxSeconds,
+      deliveredMessageCommand: Array.isArray(parsed.deliveredMessageCommand) && parsed.deliveredMessageCommand.every(part => typeof part === 'string')
+        ? parsed.deliveredMessageCommand
+        : undefined,
       pinnedStatus: parsed.pinnedStatus,
       pinnedIntervalSeconds: parsed.pinnedIntervalSeconds,
       progressMessage: parsed.progressMessage,
@@ -606,7 +612,10 @@ const batcher = new MessageBatcher({
     mcp.notification({
       method: 'notifications/claude/channel',
       params: { content, meta },
-    }).then(() => inboundLog.append(inboundLines(chatId, items, new Date().toISOString()))).catch(err => {
+    }).then(() => {
+      inboundLog.append(inboundLines(chatId, items, new Date().toISOString()))
+      runDeliveredCommand(items, access, line => process.stderr.write(line))
+    }).catch(err => {
       process.stderr.write(`telegram channel: failed to deliver inbound to Claude: ${err}\n`)
     })
   },

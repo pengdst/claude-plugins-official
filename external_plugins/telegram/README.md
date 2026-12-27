@@ -188,6 +188,7 @@ The behaviour above is tuned in `access.json`, next to `ackReaction`. Every key 
 | `typingKeepAlive` | `true` | Keep the typing indicator alive until the reply. `false` sends it once. |
 | `typingIntervalSeconds` | `4` | How often the typing indicator is resent. |
 | `typingMaxSeconds` | `600` | Stop resending this long after the last inbound message. |
+| `deliveredMessageCommand` | unset | Command and arguments, as a list, run once for each delivered message whose sender is in `allowFrom`, for example `["record-message", "--id", "{message_id}"]`. `{message_id}` is replaced by the message's id; no message text, chat id or user name is passed. It runs without a shell, detached, and is never waited for; a command that is missing or exits non-zero writes one stderr line and delivery goes on. Unset or `[]`: nothing runs. |
 | `pinnedStatus` | `true` | Maintain the pinned status message. |
 | `pinnedIntervalSeconds` | `30` | Minimum time between pinned status edits. |
 | `progressMessage` | `true` | Show the "Working…" progress message. |
